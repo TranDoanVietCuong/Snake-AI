@@ -11,7 +11,15 @@ import urllib.request
 import math
 import numpy as np
 
-# --- 1. MEDIA PIPE ---
+# --- 1. BIẾN TOÀN CỤC CHỨA KẾT QUẢ AI ---
+# Đây là "hòm thư" để luồng AI ngầm gửi kết quả về cho luồng Game chính
+detection_result = None
+
+def update_result(result: vision.HandLandmarkerResult, output_image: mp.Image, timestamp_ms: int):
+    global detection_result
+    detection_result = result
+
+# --- 2. CẤU HÌNH MEDIA PIPE (CHẾ ĐỘ LIVE_STREAM SIÊU MƯỢT) ---
 model_path = 'hand_landmarker.task'
 if not os.path.exists(model_path):
     print("Đang tải file AI model (khoảng 30MB)...")
@@ -21,28 +29,27 @@ if not os.path.exists(model_path):
 base_options = python.BaseOptions(model_asset_path=model_path)
 options = vision.HandLandmarkerOptions(
     base_options=base_options,
-    running_mode=vision.RunningMode.VIDEO,
+    running_mode=vision.RunningMode.LIVE_STREAM, # Kích hoạt chạy ngầm
     num_hands=1,
     min_hand_detection_confidence=0.7,
     min_hand_presence_confidence=0.7,
-    min_tracking_confidence=0.7
+    min_tracking_confidence=0.7,
+    result_callback=update_result # Gắn hàm nhận kết quả
 )
 detector = vision.HandLandmarker.create_from_options(options)
 
-# --- 2. CAMERA & MÀN HÌNH ---
+# --- 3. CAMERA & NỀN VŨ TRỤ ---
 cap = cv2.VideoCapture(0)
 width, height = 1280, 720  
 cap.set(3, width)
 cap.set(4, height)
 
-# --- 3. NỀN VŨ TRỤ ---
 def create_space_background(w, h):
     bg = np.zeros((h, w, 3), dtype=np.uint8)
     for y in range(h):
         color_val = int(30 * (1 - y/h)) 
         bg[y, :] = (color_val + 20, 10, color_val + 10) 
-    num_stars = 400
-    for _ in range(num_stars):
+    for _ in range(400):
         x = random.randint(0, w - 1)
         y = random.randint(0, h - 1)
         brightness = random.randint(150, 255)
@@ -71,18 +78,21 @@ score = 0
 game_over = False
 
 frame_counter = 0
-base_speed_delay = 7 
+base_speed_delay = 5 # Vì game mượt hơn nên ta có thể để delay nhỏ hơn một chút
 last_timestamp_ms = 0
 tongue_counter = 0 
+current_pose = 'UNKNOWN' # Biến lưu tư thế hiện tại
 
 def reset_game():
-    global snake_list, snake_length, food_x, food_y, direction, score, game_over
+    global snake_list, snake_length, food_x, food_y, direction, score, game_over, detection_result, current_pose
     snake_list = [[width//2, height//2]]
     snake_length = 1
     food_x, food_y = generate_food_pos(snake_list)
     direction = 'RIGHT'
     score = 0
     game_over = False
+    current_pose = 'UNKNOWN'
+    # Không reset detection_result để tránh lỗi luồng ngầm
 
 def detect_pose(landmarks):
     root_palm = landmarks[0]
@@ -104,7 +114,7 @@ def detect_pose(landmarks):
         else: return 'POINTER_UP'
 
 # ==========================================
-# GAME LOOP
+# GAME LOOP (SIÊU MƯỢT)
 # ==========================================
 while True:
     success, img_original = cap.read()
@@ -115,33 +125,41 @@ while True:
     game_frame = space_background.copy()
     pip_w, pip_h = 320, 180 
     cam_pip = cv2.resize(img_original, (pip_w, pip_h))
-    game_frame[0:pip_h, (width-pip_w):width] = cam_pip
     
-    rgb_image = cv2.cvtColor(img_input, cv2.COLOR_BGR2RGB)
-    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_image)
-    
+    # Ép thời gian tăng liên tục
     timestamp_ms = int(time.time() * 1000)
     if timestamp_ms <= last_timestamp_ms: timestamp_ms = last_timestamp_ms + 1
     last_timestamp_ms = timestamp_ms
 
-    result = detector.detect_for_video(mp_image, timestamp_ms)
-    current_pose = 'UNKNOWN'
+    # Gửi ảnh cho AI xử lý NGẦM (Hàm này không làm đứng game nữa)
+    rgb_image = cv2.cvtColor(img_input, cv2.COLOR_BGR2RGB)
+    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_image)
+    detector.detect_async(mp_image, timestamp_ms)
     
-    if result.hand_landmarks and not game_over:
-        hand_landmarks = result.hand_landmarks[0]
+    # --- ĐỌC KẾT QUẢ TỪ LUỒNG AI NGẦM ---
+    if detection_result and detection_result.hand_landmarks and not game_over:
+        hand_landmarks = detection_result.hand_landmarks[0]
         current_pose = detect_pose(hand_landmarks)
         
+        # Vẽ xương tay lên PiP
         connections = [(0,1), (1,2), (2,3), (3,4), (0,5), (5,6), (6,7), (7,8), (0,17), (17,18), (18,19), (19,20), (5,9), (9,10), (10,11), (11,12), (9,13), (13,14), (14,15), (15,16), (13,17)]
         for conn in connections:
-            x1, y1 = int(hand_landmarks[conn[0]].x * pip_w) + (width-pip_w), int(hand_landmarks[conn[0]].y * pip_h)
-            x2, y2 = int(hand_landmarks[conn[1]].x * pip_w) + (width-pip_w), int(hand_landmarks[conn[1]].y * pip_h)
-            cv2.line(game_frame, (x1, y1), (x2, y2), (0, 150, 0), 2)
+            x1 = int(hand_landmarks[conn[0]].x * pip_w)
+            y1 = int(hand_landmarks[conn[0]].y * pip_h)
+            x2 = int(hand_landmarks[conn[1]].x * pip_w)
+            y2 = int(hand_landmarks[conn[1]].y * pip_h)
+            cv2.line(cam_pip, (x1, y1), (x2, y2), (0, 255, 0), 2)
         
+        # Chốt hướng đi
         if current_pose == 'POINTER_UP' and direction != 'DOWN': direction = 'UP'
         elif current_pose == 'POINTER_DOWN' and direction != 'UP': direction = 'DOWN'
         elif current_pose == 'POINTER_LEFT' and direction != 'RIGHT': direction = 'LEFT'
         elif current_pose == 'POINTER_RIGHT' and direction != 'LEFT': direction = 'RIGHT'
 
+    # Dán PiP đã có hình xương tay lên góc màn hình chính
+    game_frame[0:pip_h, (width-pip_w):width] = cam_pip
+
+    # --- LOGIC RẮN DI CHUYỂN ---
     if not game_over:
         current_speed_delay = max(2, base_speed_delay - (score // 100))
         level = (base_speed_delay - current_speed_delay) + 1
@@ -175,40 +193,33 @@ while True:
                 
             if len(snake_list) > snake_length:
                 del snake_list[0]
-                
     else:
         current_speed_delay = max(2, base_speed_delay - (score // 100))
         level = (base_speed_delay - current_speed_delay) + 1
 
     # ==========================================
-    # --- D. ĐỒ HỌA ĐÃ VÁ LỖI XUYÊN TƯỜNG ---
+    # --- ĐỒ HỌA MƯỢT MÀ ---
     # ==========================================
     
-    # 1. Táo
     apple_cx, apple_cy = food_x + snake_block // 2, food_y + snake_block // 2
     cv2.circle(game_frame, (apple_cx, apple_cy), snake_block // 2 + 5, (0, 0, 100), -1) 
     cv2.circle(game_frame, (apple_cx, apple_cy), snake_block // 2 - 2, (0, 0, 255), -1) 
 
-    # 2. Thân rắn (Đã sửa lỗi vẽ nét vắt ngang)
     points = [(seg[0] + snake_block//2, seg[1] + snake_block//2) for seg in snake_list]
     thickness_glow = snake_block - 4
     thickness_core = thickness_glow - 6
     
     if len(points) > 0:
-        # Vẽ các đoạn thẳng nối từng đốt, cắt nét nếu nhảy xuyên tường
         for i in range(1, len(points)):
             pt1, pt2 = points[i-1], points[i]
-            # Nếu khoảng cách giữa 2 đốt quá xa (lớn hơn 1 block) thì không nối nét
             if abs(pt1[0] - pt2[0]) <= snake_block and abs(pt1[1] - pt2[1]) <= snake_block:
                 cv2.line(game_frame, pt1, pt2, (255, 255, 100), thickness_glow, lineType=cv2.LINE_AA)
                 cv2.line(game_frame, pt1, pt2, (255, 255, 200), thickness_core, lineType=cv2.LINE_AA)
         
-        # Vẽ các khớp nối tròn để thân rắn không bị rỗ ở các điểm uốn khúc
         for pt in points:
             cv2.circle(game_frame, pt, thickness_glow // 2, (255, 255, 100), -1, lineType=cv2.LINE_AA)
             cv2.circle(game_frame, pt, thickness_core // 2, (255, 255, 200), -1, lineType=cv2.LINE_AA)
 
-    # 3. Đầu rắn & Mắt
     head_pos = snake_list[-1]
     head_cx, head_cy = head_pos[0] + snake_block // 2, head_pos[1] + snake_block // 2
     cv2.circle(game_frame, (head_cx, head_cy), snake_block // 2, (0, 200, 0), -1)
@@ -230,7 +241,6 @@ while True:
         
         cv2.circle(game_frame, p1, 2, pupil_color, -1); cv2.circle(game_frame, p2, 2, pupil_color, -1)
 
-    # 4. Lưỡi thò thụt
     tongue_extended = (tongue_counter // 10) % 2 == 0 
     if tongue_extended and not game_over:
         tc = (0, 0, 255) 
@@ -258,7 +268,7 @@ while True:
         
     cv2.putText(game_frame, f'Score: {score}', (10, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (255, 255, 255), 3, lineType=cv2.LINE_AA)
 
-    cv2.imshow("Snake AI - Master Space Edition", game_frame)
+    cv2.imshow("Snake AI - Ultra Smooth Edition", game_frame)
     
     key = cv2.waitKey(1) & 0xFF
     if key == ord('q'): break
